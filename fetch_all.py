@@ -557,9 +557,11 @@ PAITO_HARIAN_URL = f'{BASE}/paito-harian/'
 KEYWORD_MAP = [
     ('hongkong pool',          'hk'),
     ('hk pools',               'hk'),
+    ('hongkong lotto',         'hkl'),
     ('hk lotto',               'hkl'),
     ('hklotto',                'hkl'),
     ('singapore',              'sgp'),
+    ('sydneypools',            'sdy'),
     ('sydney pools',           'sdy'),
     ('sydney pool',            'sdy'),
     ('sydney lotto',           'sdl'),
@@ -650,10 +652,23 @@ KEYWORD_MAP = [
 ]
 
 
-def match_market(text):
+_KW_SORTED = sorted(KEYWORD_MAP, key=lambda x: -len(x[0]))
+_KW_RE = [(re.compile(r'(?<![a-z0-9])' + re.escape(kw) + r'(?![0-9])'), key)
+          for kw, key in _KW_SORTED]
+
+
+def match_all_markets(text):
+    """Semua key pasaran yang disebut di text (keyword utuh, bukan potongan angka)."""
     tl = text.lower()
-    for kw, key in KEYWORD_MAP:
-        if kw in tl:
+    return {key for rx, key in _KW_RE if rx.search(tl)}
+
+
+def match_market(text):
+    # FIX: dulu substring biasa ('toto macau 2' ikut cocok ke 'toto macau 22/23',
+    # 'hongkong lotto' tidak dikenal). Sekarang keyword utuh + yang terpanjang dulu.
+    tl = text.lower()
+    for rx, key in _KW_RE:
+        if rx.search(tl):
             return key
     return None
 
@@ -714,6 +729,15 @@ def fetch_paito_harian():
     soup = BeautifulSoup(html, 'html.parser')
     found = {}
 
+    # FIX: sejak update situs, /paito-harian/ hanya "Portal" berisi link ke 65 halaman
+    # pasaran + ticker "Result" 10 pasaran terbaru (tanpa tanggal draw yang benar).
+    # Tanpa .paito-line tidak ada data harian yang bisa dipercaya -> jangan pakai halaman
+    # ini; semua pasaran diambil dari halaman masing-masing (tanggal akurat).
+    if not soup.find(class_='paito-line'):
+        print("  [PAITO-HARIAN] Halaman portal (tanpa paito-line) — dilewati, "
+              "semua pasaran fetch individual.\n")
+        return {}, {}
+
     containers = soup.find_all(
         ['section', 'div', 'article', 'li'],
         class_=re.compile(r'(market|pasaran|paito|result|item|card|pool)', re.I)
@@ -728,6 +752,9 @@ def fetch_paito_harian():
             continue
         key = match_market(heading_el.get_text(strip=True))
         if not key or key in found:
+            continue
+        # FIX: container pembungkus banyak pasaran -> ambigu, lewati
+        if len(match_all_markets(sec.get_text(' ', strip=True))) > 1:
             continue
         for tag in sec.find_all(['span','td','div','b','p']):
             t = tag.get_text(strip=True)
@@ -762,7 +789,8 @@ def fetch_paito_harian():
             if not (re.match(r'^\d{4}$', t) and not is_fake(t)):
                 continue
             parent_txt = block.parent.get_text(' ', strip=True) if block.parent else ''
-            key = match_market(parent_txt)
+            _ks = match_all_markets(parent_txt)
+            key = next(iter(_ks)) if len(_ks) == 1 else None
             if key and key not in found:
                 found[key] = t
                 print(f"  [{key.upper():6s}] {t}  (strategy-3 scan)")
@@ -780,9 +808,12 @@ def fetch_paito_harian():
                 if ancestor is None or ancestor.name in ['body', 'html', '[document]']:
                     break
                 ancestor_text = ancestor.get_text(' ', strip=True)
-                key = match_market(ancestor_text)
-                if key:
+                _ks = match_all_markets(ancestor_text)
+                if len(_ks) == 1:
+                    key = next(iter(_ks))
                     break
+                if len(_ks) > 1:
+                    break  # FIX: ancestor memuat >1 pasaran = ambigu, jangan tebak
                 ancestor = ancestor.parent
             if key and key not in found:
                 found[key] = t
@@ -992,6 +1023,20 @@ def main():
                                str(r.get('result','')) in _phantom
                                for r in v[:3]
                            )}
+
+    # ── DUPLIKAT GUARD ──
+    # Nilai sama persis di >=2 pasaran dari paito-harian = curiga salah petak.
+    # Buang semuanya -> dipaksa fetch halaman individual (lebih akurat).
+    if harian:
+        from collections import Counter as _Ctr2
+        _vc2 = _Ctr2(harian.values())
+        _dup = {v for v, c in _vc2.items() if c >= 2}
+        for _dv in _dup:
+            _ks = [k for k, v in harian.items() if v == _dv]
+            print(f"  [DUP] '{_dv}' di {_ks} dari paito-harian — dibuang, fetch individual")
+        if _dup:
+            harian = {k: v for k, v in harian.items() if v not in _dup}
+            harian_hist = {k: v for k, v in harian_hist.items() if k in harian}
 
     for key, (path, name) in PASARAN.items():
         if key in harian and re.match(r'^\d{4}$', harian[key]) and not is_fake(harian[key]):
